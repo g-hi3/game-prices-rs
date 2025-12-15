@@ -1,385 +1,145 @@
-use diesel::{Connection, ExpressionMethods, NullableExpressionMethods, PgConnection, QueryDsl, QueryResult, RunQueryDsl, SelectableHelper};
-use diesel::associations::HasTable;
-use diesel::dsl::IsNull;
+use diesel::{Connection, ExpressionMethods, PgConnection, QueryDsl, RunQueryDsl, SelectableHelper};
+use diesel::result::Error;
 use time::OffsetDateTime;
 
-use crate::models::{Currency, CurrencyVersion, Game, GamePurchase, GamePurchaseVersion, GameVersion, History, NewCurrency, NewGame, NewGamePurchase, NewGameVersion, NewOrder, NewStore, NewStoreVersion, Order, OrderVersion, Store, StoreVersion};
-use crate::schema::{currency_versions, game_purchase_versions, game_versions, histories, order_versions, store_versions};
+use crate::models::{Game, GameChangeset, GameVersion, NewGame};
+use crate::schema::{game, game_history, game_version};
 
-fn create_history_no_transaction(connection: &mut PgConnection) -> QueryResult<History> {
-    diesel::insert_into(histories::dsl::histories)
-        .default_values()
-        .get_result::<History>(connection)
-}
-
-pub trait HasVersionsTable {
-    type VersionsTable: HasTable;
-    type ActiveState: NullableExpressionMethods;
-
-    fn versions_table() -> Self::VersionsTable;
-    fn only_active() -> IsNull<Self::ActiveState>;
-}
-
-impl HasVersionsTable for Game {
-    type VersionsTable = game_versions::table;
-    type ActiveState = game_versions::deprecated_date;
-
-    fn versions_table() -> Self::VersionsTable {
-        game_versions::table
-    }
-
-    fn only_active() -> IsNull<Self::ActiveState> {
-        game_versions::deprecated_date.is_null()
-    }
+pub trait Repository<Entity, Changeset, PrimaryKey> {
+    fn create(changeset: Changeset) -> Result<Entity, Error>;
+    fn get(id: PrimaryKey) -> Result<Entity, Error>;
+    fn update(self, changes: Changeset) -> Result<Entity, Error>;
+    fn delete(self) -> Result<(), Error>;
 }
 
 impl Game {
-    pub fn get_all() -> QueryResult<Vec<Self>> {
-        let connection = &mut establish_db_connection();
-        Self::table()
-            .inner_join(Self::versions_table())
-            .filter(Self::only_active())
-            .select(Self::as_select())
-            .load(connection)
+    fn create_history(connection: &mut PgConnection) -> Result<i32, Error> {
+        diesel::insert_into(game_history::table)
+            .default_values()
+            .returning(game_history::id)
+            .get_result(connection)
     }
 
-    pub fn create(changeset: NewGame) -> QueryResult<Self> {
-        let connection = &mut establish_db_connection();
-        let game = connection.transaction(|conn| {
-            let history = create_history_no_transaction(conn)?;
-            let game = Self::create_no_transaction(changeset, conn)?;
-            let game_version = NewGameVersion {
-                game_id: game.id,
-                history_id: history.id,
-            };
-            _ = GameVersion::create_no_transaction(game_version, conn)?;
-            Result::<Self, diesel::result::Error>::Ok(game)
-        })?;
-        Ok(game)
+    fn create_version(history_id: i32, connection: &mut PgConnection) -> Result<GameVersion, Error> {
+        diesel::insert_into(game_version::table)
+            .values(game_version::history_id.eq(history_id))
+            .returning(GameVersion::as_select())
+            .get_result(connection)
     }
 
-    pub fn update(changeset: Self) -> QueryResult<Self> {
-        let connection = &mut establish_db_connection();
-        let game = connection.transaction(|conn| {
-            let next_game = NewGame {
-                name: changeset.name
-            };
-            let next_game = Self::create_no_transaction(next_game, conn)?;
-            let mut prev_version = GameVersion::get_by_id(changeset.id, conn)?;
-            let next_version = NewGameVersion {
-                game_id: next_game.id,
-                history_id: prev_version.history_id,
-            };
-            prev_version.deprecated_date = Some(OffsetDateTime::now_utc());
-            _ = GameVersion::update_no_transaction(prev_version, conn)?;
-            _ = GameVersion::create_no_transaction(next_version, conn)?;
-            Result::<Self, diesel::result::Error>::Ok(next_game)
-        })?;
-        Ok(game)
+    fn create_entity(game: NewGame, connection: &mut PgConnection) -> Result<Game, Error> {
+        diesel::insert_into(game::table)
+            .values(game)
+            .returning(Game::as_select())
+            .get_result(connection)
     }
 
-    pub fn delete(id: i32) -> QueryResult<()> {
+    fn get_version(game_version_id: i32, connection: &mut PgConnection) -> Result<GameVersion, Error> {
+        game_version::table
+            .filter(game_version::id.eq(game_version_id))
+            .select(GameVersion::as_select())
+            .get_result(connection)
+    }
+
+    fn update_version(game_version: GameVersion, connection: &mut PgConnection) -> Result<usize, Error> {
+        diesel::update(game_version::table)
+            .set(game_version)
+            .execute(connection)
+    }
+}
+
+impl Repository<Game, GameChangeset, i32> for Game {
+    fn create(changeset: GameChangeset) -> Result<Game, Error> {
         let connection = &mut establish_db_connection();
+        let history_id = Self::create_history(connection)?;
+        let version = Self::create_version(history_id, connection)?;
+        let new_game = NewGame::new(changeset, version.id);
+        Self::create_entity(new_game, connection)
+    }
+    
+    /// Gets the currently active `Game` for the given `game_id`.
+    /// 
+    /// **Note:** The `id` of the returned `Game` might be different from `game_id`.
+    /// This is because this method will fetch the current version of the game that had `game_id` as its `id` anywhere in its history.
+    fn get(game_id: i32) -> Result<Game, Error> {
+        let connection = &mut establish_db_connection();
+        
         connection.transaction(|conn| {
-            let mut current_version = GameVersion::get_by_id(id, conn)?;
-            current_version.deprecated_date = Some(OffsetDateTime::now_utc());
-            _ = GameVersion::update_no_transaction(current_version, conn)?;
-            Ok(())
+            let history_id = game_version::table
+                .inner_join(game::table)
+                .filter(game::id.eq(game_id))
+                .select(game_version::history_id)
+                .get_result::<i32>(conn)?;
+
+            game_history::table
+                .inner_join(
+                    game_version::table
+                        .inner_join(game::table))
+                .filter(game_history::id.eq(history_id))
+                .filter(game_version::deprecated_date.is_null())
+                .select(Game::as_select())
+                .get_result(conn)
         })
     }
-
-    fn create_no_transaction(changeset: NewGame, connection: &mut PgConnection) -> QueryResult<Self> {
-        diesel::insert_into(Self::table())
-            .values(changeset)
-            .get_result::<Self>(connection)
-    }
-}
-
-impl GameVersion {
-    fn get_by_id(id: i32, connection: &mut PgConnection) -> QueryResult<Self> {
-        Self::table()
-            .filter(game_versions::game_id.eq(id))
-            .filter(<Game as HasVersionsTable>::only_active())
-            .get_result::<Self>(connection)
-    }
-
-    fn create_no_transaction(changeset: NewGameVersion, connection: &mut PgConnection) -> QueryResult<Self> {
-        diesel::insert_into(Self::table())
-            .values(changeset)
-            .get_result::<Self>(connection)
-    }
-
-    fn update_no_transaction(changeset: Self, connection: &mut PgConnection) -> QueryResult<Self> {
-        diesel::update(Self::table())
-            .filter(game_versions::game_id.eq(changeset.game_id))
-            .set(changeset)
-            .get_result::<Self>(connection)
-    }
-}
-
-impl HasVersionsTable for Store {
-    type VersionsTable = store_versions::table;
-    type ActiveState = store_versions::deprecated_date;
-
-    fn versions_table() -> Self::VersionsTable {
-        store_versions::table
-    }
-
-    fn only_active() -> IsNull<Self::ActiveState> {
-        store_versions::deprecated_date.is_null()
-    }
-}
-
-impl Store {
-    pub fn get_all() -> QueryResult<Vec<Self>> {
+    
+    fn update(self, changes: GameChangeset) -> Result<Game, Error> {
         let connection = &mut establish_db_connection();
-        Self::table()
-            .inner_join(Self::versions_table())
-            .filter(Self::only_active())
-            .select(Self::as_select())
-            .load(connection)
-    }
-
-    pub fn create(changeset: NewStore) -> QueryResult<Self> {
-        let connection = &mut establish_db_connection();
-        let store = connection.transaction(|conn| {
-            let history = create_history_no_transaction(conn)?;
-            let store = Self::create_no_transaction(changeset, conn)?;
-            let store_version = NewStoreVersion {
-                store_id: store.id,
-                history_id: history.id,
-            };
-            _ = StoreVersion::create_no_transaction(store_version, conn)?;
-            Result::<Self, diesel::result::Error>::Ok(store)
-        })?;
-        Ok(store)
-    }
-
-    pub fn update(changeset: Self) -> QueryResult<Self> {
-        let connection = &mut establish_db_connection();
-        let store = connection.transaction(|conn| {
-            let next_store = NewStore {
-                name: changeset.name
-            };
-            let next_store = Self::create_no_transaction(next_store, conn)?;
-            let mut prev_version = StoreVersion::get_by_id(changeset.id, conn)?;
-            let next_version = NewStoreVersion {
-                store_id: next_store.id,
-                history_id: prev_version.history_id,
-            };
-            prev_version.deprecated_date = Some(OffsetDateTime::now_utc());
-            _ = StoreVersion::update_no_transaction(prev_version, conn)?;
-            _ = StoreVersion::create_no_transaction(next_version, conn)?;
-            Result::<Self, diesel::result::Error>::Ok(next_store)
-        })?;
-        Ok(store)
-    }
-
-    pub fn delete(id: i32) -> QueryResult<()> {
-        let connection = &mut establish_db_connection();
+        
         connection.transaction(|conn| {
-            let mut current_version = StoreVersion::get_by_id(id, conn)?;
-            current_version.deprecated_date = Some(OffsetDateTime::now_utc());
-            _ = StoreVersion::update_no_transaction(current_version, conn)?;
-            Ok(())
+            let now = OffsetDateTime::now_utc();
+            let mut prev_version = Self::get_version(self.version_id, conn)?;
+            prev_version.deprecated_date = Some(now);
+            let game_version = Self::create_version(prev_version.history_id, conn)?;
+            _ = Self::update_version(prev_version, conn)?;
+            let new_game = NewGame::new(changes, game_version.id);
+            Self::create_entity(new_game, conn)
         })
     }
-
-    fn create_no_transaction(changeset: NewStore, connection: &mut PgConnection) -> QueryResult<Self> {
-        diesel::insert_into(Self::table())
-            .values(changeset)
-            .get_result::<Self>(connection)
-    }
-}
-
-impl HasTable for GameVersion {
-    type Table = game_versions::table;
-
-    fn table() -> Self::Table {
-        game_versions::table
-    }
-}
-
-impl HasTable for StoreVersion {
-    type Table = store_versions::table;
-
-    fn table() -> Self::Table {
-        store_versions::table
-    }
-}
-
-impl StoreVersion {
-    fn get_by_id(id: i32, connection: &mut PgConnection) -> QueryResult<Self> {
-        Self::table()
-            .filter(store_versions::store_id.eq(id))
-            .filter(<Store as HasVersionsTable>::only_active())
-            .get_result::<Self>(connection)
-    }
-
-    fn create_no_transaction(changeset: NewStoreVersion, connection: &mut PgConnection) -> QueryResult<Self> {
-        diesel::insert_into(Self::table())
-            .values(changeset)
-            .get_result::<Self>(connection)
-    }
-
-    fn update_no_transaction(changeset: Self, connection: &mut PgConnection) -> QueryResult<Self> {
-        diesel::update(Self::table())
-            .filter(store_versions::store_id.eq(changeset.store_id))
-            .set(changeset)
-            .get_result::<Self>(connection)
-    }
-}
-
-impl HasVersionsTable for Currency {
-    type VersionsTable = currency_versions::table;
-    type ActiveState = currency_versions::deprecated_date;
-
-    fn versions_table() -> Self::VersionsTable {
-        currency_versions::table
-    }
-
-    fn only_active() -> IsNull<Self::ActiveState> {
-        currency_versions::deprecated_date.is_null()
-    }
-}
-
-impl Currency {
-    pub fn get_all() -> QueryResult<Vec<Self>> {
+    
+    fn delete(self) -> Result<(), Error> {
         let connection = &mut establish_db_connection();
-        Self::table()
-            .inner_join(Self::versions_table())
-            .filter(Self::only_active())
-            .select(Self::as_select())
-            .load(connection)
-    }
-
-    pub fn create(changeset: NewCurrency) -> QueryResult<Self> {
-        let connection = &mut establish_db_connection();
-        let currency = connection.transaction(|conn| {
-            let history = diesel::insert_into(histories::dsl::histories)
-                .default_values()
-                .get_result::<History>(conn)?;
-            let currency = diesel::insert_into(Self::table())
-                .values(changeset)
-                .get_result::<Self>(conn)?;
-            _ = diesel::insert_into(Self::versions_table())
-                .values((currency_versions::currency_id.eq(currency.id), currency_versions::history_id.eq(history.id)))
-                .execute(conn)?;
-            Result::<Self, diesel::result::Error>::Ok(currency)
-        })?;
-        Ok(currency)
-    }
-}
-
-impl HasTable for CurrencyVersion {
-    type Table = currency_versions::table;
-
-    fn table() -> Self::Table {
-        currency_versions::table
-    }
-}
-
-impl HasVersionsTable for Order {
-    type VersionsTable = order_versions::table;
-    type ActiveState = order_versions::deprecated_date;
-
-    fn versions_table() -> Self::VersionsTable {
-        order_versions::table
-    }
-
-    fn only_active() -> IsNull<Self::ActiveState> {
-        order_versions::deprecated_date.is_null()
-    }
-}
-
-impl Order {
-    pub fn get_all() -> QueryResult<Vec<Self>> {
-        let connection = &mut establish_db_connection();
-        Self::table()
-            .inner_join(Self::versions_table())
-            .filter(Self::only_active())
-            .select(Self::as_select())
-            .load(connection)
-    }
-
-    fn create(changeset: NewOrder) -> QueryResult<Self> {
-        let connection = &mut establish_db_connection();
-        let order = connection.transaction(|conn| {
-            let history = diesel::insert_into(histories::dsl::histories)
-                .default_values()
-                .get_result::<History>(conn)?;
-            let order = diesel::insert_into(Self::table())
-                .values(changeset)
-                .get_result::<Self>(conn)?;
-            _ = diesel::insert_into(Self::versions_table())
-                .values((order_versions::order_id.eq(order.id), order_versions::history_id.eq(history.id)))
-                .execute(conn)?;
-            Result::<Self, diesel::result::Error>::Ok(order)
-        })?;
-        Ok(order)
-    }
-}
-
-impl HasTable for OrderVersion {
-    type Table = order_versions::table;
-
-    fn table() -> Self::Table {
-        order_versions::table
-    }
-}
-
-impl HasVersionsTable for GamePurchase {
-    type VersionsTable = game_purchase_versions::table;
-    type ActiveState = game_purchase_versions::deprecated_date;
-
-    fn versions_table() -> Self::VersionsTable {
-        game_purchase_versions::table
-    }
-
-    fn only_active() -> IsNull<Self::ActiveState> {
-        game_purchase_versions::deprecated_date.is_null()
-    }
-}
-
-impl GamePurchase {
-    fn get_all() -> QueryResult<Vec<Self>> {
-        let connection = &mut establish_db_connection();
-        Self::table()
-            .inner_join(Self::versions_table())
-            .filter(Self::only_active())
-            .select(Self::as_select())
-            .load(connection)
-    }
-
-    fn create(changeset: NewGamePurchase) -> QueryResult<Self> {
-        let connection = &mut establish_db_connection();
-        let purchase = connection.transaction(|conn| {
-            let history = diesel::insert_into(histories::dsl::histories)
-                .default_values()
-                .get_result::<History>(conn)?;
-            let purchase = diesel::insert_into(Self::table())
-                .values(changeset)
-                .get_result::<Self>(conn)?;
-            _ = diesel::insert_into(Self::versions_table())
-                .values((game_purchase_versions::purchase_id.eq(purchase.id), game_purchase_versions::history_id.eq(history.id)))
-                .execute(conn)?;
-            Result::<Self, diesel::result::Error>::Ok(purchase)
-        })?;
-        Ok(purchase)
-    }
-}
-
-impl HasTable for GamePurchaseVersion {
-    type Table = game_purchase_versions::table;
-
-    fn table() -> Self::Table {
-        game_purchase_versions::table
+        
+        connection.transaction(|conn| {
+            let mut game_version = Self::get_version(self.version_id, conn)?;
+            game_version.deprecated_date = Some(OffsetDateTime::now_utc());
+            _ = Self::update_version(game_version, conn)?;
+            Ok(())
+        })
     }
 }
 
 fn establish_db_connection() -> PgConnection {
-    let database_url = std::env::var("DATABASE_URL")
-        .expect("Environment variable DATABASE_URL must be set!");
+    let database_url =
+        std::env::var("DATABASE_URL").expect("Environment variable DATABASE_URL must be set!");
+    
     PgConnection::establish(&database_url)
         .unwrap_or_else(|_| panic!("Error connecting to {database_url}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::models::{Game, GameChangeset};
+    use crate::repositories::Repository;
+
+    #[test]
+    fn test_create() {
+        dotenvy::dotenv().ok();
+        let game_name = String::from("Hades");
+        
+        let changeset = GameChangeset {
+            name: game_name.clone()
+        };
+        
+        let game = Game::create(changeset)
+            .expect("Game should've been created");
+        
+        assert_eq!(game.name, game_name);
+        let returned_game_id = game.id;
+        
+        let game = Game::get(returned_game_id)
+            .expect("Game should've been in the repository");
+        
+        assert_eq!(game.name, game_name);
+        assert_eq!(game.id, returned_game_id);
+    }
 }

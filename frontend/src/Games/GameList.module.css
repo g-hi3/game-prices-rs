@@ -1,0 +1,13 @@
+.gamesTable {
+    border-spacing: 0;
+}
+
+.gamesTable thead th {
+    background-color: #333333;
+}
+
+.gamesTable td,
+.gamesTable th {
+    border: 1px solid white;
+    padding: 10px;
+}

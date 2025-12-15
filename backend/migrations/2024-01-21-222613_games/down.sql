@@ -1,5 +1,5 @@
-drop view active_games;
-drop table game_versions;
-drop table games;
-drop table histories;
+drop view active_game;
+drop table game;
+drop table game_version;
+drop table game_history;
 drop extension btree_gist;
